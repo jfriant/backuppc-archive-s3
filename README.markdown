@@ -1,150 +1,209 @@
-BackupPC_archiveHost_s3
-=======================
+BackupPC archives to S3 Deep Archive
+====================================
 
-This is a Python script that acts as an interface between
-[BackupPC](http://backuppc.sourceforge.net/) and
-[Amazon S3](http://aws.amazon.com/s3/).  It uses BackupPC's
-[archive function](http://backuppc.sourceforge.net/faq/BackupPC.html#archive_functions)
-to extract a tarball and split it into chunks, like the normal archive
-function.  Then, the chunks are encrypted using gpg and transmitted to
-S3 using [Boto](https://github.com/boto/boto).
+`BackupPC_archiveHost_s3deep` connects [BackupPC](https://backuppc.github.io/backuppc/)'s
+[archive function](https://backuppc.github.io/backuppc/BackupPC.html#Archive-functions)
+to Amazon S3 with the `DEEP_ARCHIVE` storage class. It streams each backup:
+
+    BackupPC_tarCreate ─► split into chunks ─► zstd ─► gpg --encrypt ─► spool ─► S3
+
+- **Bounded disk use.** Only `buffer_chunks` encrypted chunks are ever on disk (by
+  default 3 × 16 GiB), however large the backup.
+- **Bounded memory.** Upload memory is about `part_size_mib × concurrency` (512 MiB by
+  default). zstd and gpg stream their data.
+- **Resumable.** Each chunk is compressed and encrypted on its own and uploaded as one
+  S3 object. If a run is interrupted, the next run skips the chunks already in S3,
+  checking with SHA-256 that the regenerated tar stream still matches them. If it no
+  longer matches, the backup starts over.
+- **Public-key encryption.** The server only has the gpg *public* key. The private key,
+  needed only to restore, stays somewhere else.
+- **Complete or not at all.** A `manifest.json`, written last, lists every chunk with
+  its sizes and SHA-256 sums. Backups without a manifest are incomplete.
+- **Pruning.** After each successful archive, older backups of that host are deleted
+  (keeping `keep_last`), but never before Deep Archive's 180-day minimum storage charge
+  has been paid.
+
+S3 layout:
+
+    s3://<bucket>/<prefix>/<host>/<backupNum>/chunk-00001.tar.zst.gpg   (DEEP_ARCHIVE)
+                                               chunk-00002.tar.zst.gpg
+                                               ...
+                                               manifest.json             (STANDARD)
+
+The examples below assume the [Docker BackupPC](https://github.com/adferrand/docker-backuppc)
+image, with the host folder `/srv/backuppc` mounted in the container at
+`/data/backuppc`, and this project in `/home/backuppc/backuppc-archive-s3` (which is
+persistent). **Every path in BackupPC's settings and in `config.toml` must be the
+path inside the container.**
+
 
 Installation
 ------------
 
-I wrote this script some years ago, and can't remember how to get it going.
-But, here's going to be my best guess :-)
+Run these inside the container (`docker exec -it -u backuppc <container> sh`) unless
+noted.
 
-### Install the prerequisites
+### 1. Dependencies
 
-> You will need Python, [Boto](https://github.com/boto/boto), and a
-> working BackupPC installation.
+```sh
+# as root in the container
+apk add zstd
+```
 
-> Note: Python 2.6+ and Boto 2.0+ are required for recent changes, which
-> include multiprocessing support.  I may make these optional later on,
-> but until then, tag stable-20110610 is what was running before I decided
-> to mess with things!
+`apk` packages are lost when the container is recreated from a new image, so add
+`zstd` to your image (or re-run this) after upgrades. If it is missing, the archive
+fails at once with a clear message. You can also set `[compression] method = "none"`.
 
-### Download and install this script
+```sh
+cd /home/backuppc/backuppc-archive-s3
+python3 -m venv venv
+venv/bin/pip install -r requirements.txt
+```
 
-> Something like this seems like a good idea:
->  
->       cd /usr/local/src/
->       git clone git://github.com/rtucker/backuppc-archive-s3.git
->
-> Then create a link from `/usr/share/backuppc/bin/` to here:
->
->       ln -s /usr/local/src/backuppc-archive-s3/BackupPC_archiveHost_s3 /usr/share/backuppc/bin/
+The scripts' `#!` line points at `/home/backuppc/backuppc-archive-s3/venv/bin/python3`.
+If an image upgrade changes the Python version, recreate the venv.
 
-### Configure this script
+### 2. The gpg key
 
-> Create a file in this directory called `secrets.py`, based upon the
-> `secrets.py.orig` file.  It should have your AWS Access and Shared keys,
-> a passphrase that will be used to encrypt the tarballs.
-> 
->       accesskey = 'ASDIASDVINASDVASsvblahblah'
->       sharedkey = '889rv98rv8fmasmvasdvsdvasdv'
->       gpgsymmetrickey = 'hunter2'
->
-> Previously, you could use a `speedfile` to change the permitted upstream
-> bandwidth on the fly.  This was cantankerous and was ultimately dropped
-> in September 2011.  See tag stable-20110610 if you need this functionality
-> (and open an issue to let me know!), or take a look at
-> [The Wonder Shaper](http://lartc.org/wondershaper/) to limit throughput
-> on a system-wide level.
- 
-### Configure BackupPC
+On a **different, trusted machine**, create a key and export its public half:
 
-> From the BackupPC configuration interface, go to `Edit Hosts` and add a
-> new host, `archiveS3`, which looks like the existing `archive` host.
-> Save this, select the `archives3` host, and then `Edit Config` for that
-> host.
-> 
-> Change the settings on each tab as follows:
-> 
->> #### Xfer
->>      XferMethod:         archive
->>      ArchiveDest:        /var/lib/backuppc/archives3
->>      ArchiveComp:        bzip2
->>      ArchiveSplit:       500
->>      ArchiveClientCmd:   $Installdir/bin/BackupPC_archiveHost_s3 $tarCreatePath $splitpath $parpath $host $backupnumber $compression $compext $splitsize $archiveloc $parfile *
->> 
->> #### Backup Settings
->>      ClientTimeout:      720000
-> 
-> That should be just about it.  Note that `ArchiveDest` is where it will
-> stage the tarballs before it uploads them; this must have enough disk
-> space for your archive!  `ArchiveSplit` is the size of each tar file,
-> in megabytes; you may want to adjust this for your needs.  Also, the
-> `ArchiveClientCmd` is the default, except with the `_s3` added.
+```sh
+gpg --quick-generate-key "BackupPC archive" default default never
+gpg --list-keys "BackupPC archive"                # note the 40-character fingerprint
+gpg --export --armor <FINGERPRINT> > backuppc-archive.pub.asc
+gpg --export-secret-keys --armor <FINGERPRINT> > backuppc-archive.secret.asc
+```
 
-### Use it
+Keep `backuppc-archive.secret.asc` and its passphrase safe in at least two places
+(e.g. a password manager and offline media). **Without it the archives cannot be
+restored.**
 
-> Go to the main page for the `archives3` host and click `Start Archive`.
-> To start with, just tick the box next to the smallest backup you have,
-> then `Archive selected hosts`.  Go with the defaults (which look
-> suspiciously like what you set on the Xfer tab, do they not?  :-) and
-> then `Start the Archive`.
-> 
-> Watch syslog and hopefully everything will work.  If it does not, there
-> will be decent debugging output in the archive job's log, viewable via
-> the BackupPC console.
+Copy only `backuppc-archive.pub.asc` to the BackupPC server and import it as the
+`backuppc` user:
 
-backup-manager.py
------------------
+```sh
+gpg --import backuppc-archive.pub.asc
+```
 
-There is a companion script, `backup-manager.py`, that can be used to see
-what's on S3.  Run it with no arguments to get a listing of backups and
-their ages, or use the `--help` argument to see what it can do.
+### 3. AWS
 
-The "crown jewel" of this whole system is the `script` command, which
-produces a script that can be used to restore a backup.  It uses S3's
-[Query String Request Authentication](http://docs.amazonwebservices.com/AmazonS3/latest/dev/index.html?RESTAuthentication.html#RESTAuthenticationQueryStringAuth)
-mechanism to generate temporary URLs to download each file required to
-restore a backup.
+Create a bucket, and an IAM user for BackupPC with a policy like this one (replace
+`BUCKET`; the bucket-level actions in the second statement are needed only by
+`s3deep-manage init-bucket`):
 
-Each night, from `cron`, I run a script:
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow",
+     "Action": ["s3:ListBucket", "s3:ListBucketMultipartUploads"],
+     "Resource": "arn:aws:s3:::BUCKET"},
+    {"Effect": "Allow",
+     "Action": ["s3:GetLifecycleConfiguration", "s3:PutLifecycleConfiguration",
+                "s3:PutBucketPublicAccessBlock"],
+     "Resource": "arn:aws:s3:::BUCKET"},
+    {"Effect": "Allow",
+     "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject", "s3:RestoreObject",
+                "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"],
+     "Resource": "arn:aws:s3:::BUCKET/*"}
+  ]
+}
+```
 
-        #!/bin/sh
-        BACKUPMGR=/path/to/backup-manager.py
+Put its keys in `/home/backuppc/.aws/credentials` (`chmod 600`):
 
-        # Delete all backups older than 30 days.
-        $BACKUPMGR delete --age=30
+```ini
+[default]
+aws_access_key_id = ...
+aws_secret_access_key = ...
+```
 
-        # Create restore scripts, valid for one week, for all of my computers
-        cd /home/rtucker/Dropbox/RestoreScripts/
-        $BACKUPMGR --expire=604800 --host=gandalf script > restore_gandalf.sh
-        $BACKUPMGR --expire=604800 --host=witte script > restore_witte.sh
-        # etc, etc
+### 4. Configuration
 
-        # Output a list of what's on the server
-        $BACKUPMGR
+```sh
+cp config.example.toml config.toml
+```
 
-The output of this is mailed to me, so I always know what's going on!
+Edit `config.toml`: at least `bucket`, `region` and the gpg `recipient` fingerprint.
+Each setting is explained in the file. Then prepare the bucket (this blocks public
+access and adds a lifecycle rule that cleans up abandoned multipart uploads, which S3
+otherwise bills for quietly):
 
-FAQs
-----
-*   BackupPC is written in Perl.  Why is this thing written in Python?
+```sh
+./s3deep-manage init-bucket
+```
 
-    I know Python much better than I know Perl, so I wrote it in Python.
-    The good news is that BackupPC doesn't care, but it does mean this
-    probably won't be part of the BackupPC main distribution any time soon.
+### 5. BackupPC
 
-*   Is this project dead?
+Add an archive host (e.g. `archives3`) and set, on its **Xfer** tab:
 
-    You could say that.  A lot of [my projects](https://github.com/rtucker/)
-    are one-off scripts that solve a very specific need I have, and I don't
-    put too much thought into making them useful for other people.  This
-    script works for me and (sorta) meets my needs, so that's where it is.
+    XferMethod:        archive
+    ArchiveDest:       /data/backuppc/archive
+    ArchiveComp:       none
+    ArchiveSplit:      0
+    ArchiveClientCmd:  /home/backuppc/backuppc-archive-s3/BackupPC_archiveHost_s3deep $tarCreatePath $splitpath $parpath $host $backupnumber $compression $compext $splitsize $archiveloc $parfile *
 
-*   What changed in September 2011?
+and on **Backup Settings**, `ClientTimeout: 720000`. Create the `ArchiveDest` folder
+(`mkdir -p /data/backuppc/archive`). It is used as the spool unless `[spool] dir` is
+set. `ArchiveComp` and `ArchiveSplit` are ignored, because compression and chunk size
+come from `config.toml`.
 
-    I got tired of seeing a square-wave pattern on my throughput graphs,
-    and so I modified the system to use Python's
-    [multiprocessing](http://docs.python.org/library/multiprocessing.html)
-    library.  It will now run GPG encryption jobs in the background,
-    with as many CPUs as you have available, while transmitting files.
+Progress is written to the archive job's log in the BackupPC web interface, and to
+`archive_run.log` in `[log] dir`.
 
-    This probably isn't a problem for anyone else, but my BackupPC server
-    is slow (exactly one "Intel(R) Pentium(R) 4 CPU 1.70GHz") and is
-    behind a very asymmetric cable modem connection.
+
+Managing and restoring backups
+------------------------------
+
+```sh
+./s3deep-manage list [HOST]               # hosts, backups, sizes, complete or not
+./s3deep-manage verify HOST NUM           # check every chunk against the manifest (no download)
+./s3deep-manage prune [HOST] --dry-run    # what pruning would delete
+./s3deep-manage delete HOST NUM --yes     # delete one backup, e.g. an abandoned incomplete one
+```
+
+Restoring is done on a machine that has the **private** key, this project, and a
+`config.toml` (its `gpg` and `s3` settings are the ones used):
+
+```sh
+./s3deep-manage restore-request HOST NUM            # Bulk tier (up to 48 h); --tier Standard is ~12 h
+./s3deep-manage restore-status HOST NUM             # repeat until all chunks are "ready"
+./s3deep-manage download HOST NUM -o HOST-NUM.tar   # or: -o - | tar -x -C /restore/here
+```
+
+`download` checks the SHA-256 of every chunk, encrypted and decrypted, and of the
+whole tar. gpg asks for the private key's passphrase through its usual pinentry. The
+restored copies stay available for `--days` (default 7).
+
+Without this tool, a chunk can be restored by hand with
+`gpg --decrypt chunk-00001.tar.zst.gpg | zstd -d`. Concatenating the chunks in order
+produces the original tar.
+
+
+Legacy Glacier vault archives
+-----------------------------
+
+`manage_archive.py` manages archives uploaded to Glacier *vaults* by the previous
+version of this project (inventory jobs, listing, deleting). Keep it until those
+archives have been deleted. Those archives were encrypted with the old gpg symmetric
+passphrase.
+
+
+Development
+-----------
+
+```sh
+python3 -m venv venv && venv/bin/pip install -r requirements-dev.txt
+venv/bin/python -m pytest tests
+```
+
+The tests need `gpg` and `zstd` on the PATH. S3 is simulated with
+[moto](https://github.com/getmoto/moto).
+
+
+History
+-------
+
+Originally written by Ryan S. Tucker as `BackupPC_archiveHost_s3`, later adapted for
+Glacier vaults, and rewritten in 2026 for streaming, resumable uploads to S3 Deep
+Archive. See `COPYRIGHT`.

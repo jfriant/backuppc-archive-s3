@@ -1,4 +1,7 @@
+config.toml
 secrets.py
 *.pyc
+__pycache__/
 venv/
 data/
+jobs/

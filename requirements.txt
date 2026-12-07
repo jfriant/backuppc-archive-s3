@@ -1,4 +1,5 @@
-boto3==1.26.6
+boto3==1.44.19
+# Used only by manage_archive.py (legacy Glacier vault management)
 python-dateutil==2.8.2
 rich==12.6.0
 SQLObject==3.10.0

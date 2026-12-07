@@ -1,0 +1,53 @@
+# Configuration for BackupPC_archiveHost_s3deep and s3deep-manage.
+#
+# Copy to config.toml in this folder (or point $BACKUPPC_S3DEEP_CONFIG at it).
+# All paths are as seen by the process that runs the script: if BackupPC runs in
+# Docker, use paths inside the container.
+#
+# AWS credentials are NOT stored here. boto3 finds them in the usual places:
+# ~/.aws/credentials (optionally choose a [profile] below) or the environment
+# variables AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY.
+
+[s3]
+bucket = "my-backuppc-archive"
+prefix = "backuppc"               # objects go to <prefix>/<host>/<backupNum>/
+region = "us-east-1"
+# profile = "backuppc"            # a profile in ~/.aws/credentials
+storage_class = "DEEP_ARCHIVE"
+
+[gpg]
+# Fingerprint of the PUBLIC key that backups are encrypted to. Only the public
+# key needs to be in the keyring on the BackupPC server; keep the private key
+# somewhere else (it is needed only to restore).
+recipient = "0123456789ABCDEF0123456789ABCDEF01234567"
+path = "/usr/bin/gpg"
+# homedir = "/home/backuppc/.gnupg"
+
+[compression]
+method = "zstd"                   # "zstd" (needs the zstd program) or "none"
+zstd_path = "/usr/bin/zstd"
+level = 3                         # 1-19; 3 is fast enough to keep up with 1 Gbps
+threads = 0                       # 0 = one per CPU core
+
+[spool]
+# Encrypted chunks wait here before upload. Defaults to BackupPC's ArchiveDest.
+# dir = "/data/backuppc/archive"
+chunk_size_mib = 16384            # raw tar bytes per chunk (16 GiB)
+buffer_chunks = 3                 # most chunks on disk at once: disk use <= 3 x 16 GiB
+
+[upload]
+part_size_mib = 64                # multipart part size
+concurrency = 8                   # parts uploaded in parallel; RAM use ~= part size x concurrency
+retries = 5                       # whole-chunk retries, on top of boto3's per-request retries
+
+[prune]
+# After each successful archive, keep this many complete backups per host and
+# delete older ones. 0 disables pruning.
+keep_last = 2
+# Deep Archive bills every object for at least 180 days, so deleting sooner saves
+# nothing. Older backups are kept until they reach this age, then pruned.
+min_age_days = 180
+
+[log]
+dir = "/home/backuppc/log"        # archive_run.log is written here as well as to BackupPC's log
+nice = 10                         # CPU priority for tar, zstd and gpg

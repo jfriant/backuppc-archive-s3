@@ -1,0 +1,11 @@
+#!/home/backuppc/backuppc-archive-s3/venv/bin/python3
+# See README.markdown. The shebang points at this project's virtualenv; adjust it
+# if the project lives somewhere else.
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from s3deep.manage import main  # noqa: E402
+
+sys.exit(main())
