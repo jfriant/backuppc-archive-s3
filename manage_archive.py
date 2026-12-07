@@ -201,7 +201,7 @@ def main():
             while True:
                 # Print info about retrieved vaults
                 for vault in vaults:
-                    console.print(f'{vault["NumberOfArchives"]:3d}  {human_readable_size(vault["SizeInBytes"]):12d}  {vault["VaultName"]}')
+                    console.print(f'{vault["NumberOfArchives"]:3d}  {human_readable_size(vault["SizeInBytes"]):12s}  {vault["VaultName"]}')
 
                 # If no more vaults exist, exit loop, otherwise retrieve the next batch
                 if marker is None:
